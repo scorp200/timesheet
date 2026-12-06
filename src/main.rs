@@ -19,9 +19,12 @@ use widgets::{FlatButton, ProgressTrack, button, dialog_header, text_field};
 
 const SLOTS_PER_DAY: usize = 24 * 4;
 const ROW_H: f32 = 18.0;
-const HEADER_H: f32 = 40.0;
+const TOTAL_ROW_H: f32 = 22.0;
+const HEADER_H: f32 = 26.0;
 const GUTTER_W: f32 = 80.0;
 const WEEK_TARGET_HOURS: f32 = 40.0;
+const SIDE_HINT_TEXT: &str =
+    "Left-drag: paint · Right-drag: erase\nKeys 1 to 9: pick project · Esc: drop tool";
 /// Shown for the eraser tool. Icons must have a drawn glyph in egui's bundled fonts:
 /// some characters (like ✕) are listed by a font but drawn as nothing.
 const ERASER_ICON: &str = "🗙";
@@ -72,7 +75,10 @@ impl Data {
         self.days.get(&date).and_then(|d| d[slot])
     }
 
-    fn set_slot(&mut self, date: NaiveDate, slot: usize, value: Option<u64>) {
+    fn set_slot(&mut self, date: NaiveDate, slot: usize, value: Option<u64>) -> bool {
+        if self.slot(date, slot) == value {
+            return false;
+        }
         let day = self
             .days
             .entry(date)
@@ -81,6 +87,7 @@ impl Data {
         if is_empty_day(day) {
             self.days.remove(&date);
         }
+        true
     }
 
     fn project(&self, id: u64) -> Option<&Project> {
@@ -569,10 +576,17 @@ impl TimesheetApp {
                         ui.add(
                             egui::Button::selectable(selected, label)
                                 .right_text(hours(slots))
+                                .truncate()
                                 .min_size(Vec2::new(ui.available_width(), 0.0)),
                         )
                     });
-                    let resp = row.inner;
+                    let mut resp = row.inner;
+                    if resp
+                        .intrinsic_size()
+                        .is_some_and(|s| s.x > resp.rect.width() + 1.0)
+                    {
+                        resp = resp.on_hover_text(&project.name);
+                    }
                     if resp.clicked() {
                         self.tool = toggle(self.tool, Tool::Paint(id));
                     }
@@ -600,7 +614,7 @@ impl TimesheetApp {
 
     /// Hint text and the week's progress, pinned to the bottom of the side panel.
     fn week_summary(&self, ui: &mut egui::Ui, dates: &[NaiveDate]) {
-        ui.weak("Left-drag: paint · Right-drag: erase\nKeys 1 to 9: pick project · Esc: drop tool");
+        ui.weak(SIDE_HINT_TEXT);
         ui.separator();
         ui.add_space(4.0);
 
@@ -669,18 +683,11 @@ impl TimesheetApp {
                 painter.rect_filled(cell.shrink(1.0), 4.0, visuals.selection.bg_fill);
             }
             painter.text(
-                cell.center_top() + Vec2::new(0.0, 4.0),
-                Align2::CENTER_TOP,
+                cell.center(),
+                Align2::CENTER_CENTER,
                 date.format("%a %-d").to_string(),
                 FontId::proportional(14.0),
                 visuals.strong_text_color(),
-            );
-            painter.text(
-                cell.center_bottom() - Vec2::new(0.0, 4.0),
-                Align2::CENTER_BOTTOM,
-                hours(self.data.filled_slots(date)),
-                FontId::proportional(12.0),
-                visuals.weak_text_color(),
             );
         }
     }
@@ -702,21 +709,20 @@ impl TimesheetApp {
             .collect()
     }
 
-    /// One row per project with time this week, showing its hours under each day.
+    /// One row per project with time this week, followed by a daily total row.
     /// Clicking a number copies it for pasting into another time tracker.
     fn day_breakdown(&self, ui: &mut egui::Ui, col_w: f32) {
+        let dates = self.week_dates();
         let rows = self.breakdown_rows();
-        if rows.is_empty() {
-            return;
-        }
 
         let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), rows.len() as f32 * ROW_H),
+            Vec2::new(ui.available_width(), breakdown_height(rows.len())),
             Sense::hover(),
         );
         let painter = ui.painter_at(rect);
         let visuals = ui.visuals().clone();
         let font = FontId::proportional(12.0);
+        let line_color = visuals.widgets.noninteractive.bg_stroke.color;
         for (r, (project, per_day)) in rows.iter().enumerate() {
             let y = rect.top() + r as f32 * ROW_H;
             if r % 2 == 1 {
@@ -787,11 +793,64 @@ impl TimesheetApp {
                 );
             }
         }
+
+        // Daily totals row at the very bottom.
+        let total_y = rect.top() + rows.len() as f32 * ROW_H;
+        let total_font = FontId::proportional(12.5);
+        let total_label = Rect::from_min_size(
+            Pos2::new(rect.left(), total_y),
+            Vec2::new(GUTTER_W, TOTAL_ROW_H),
+        );
+        painter.text(
+            total_label.left_center() + Vec2::new(6.0, 0.0),
+            Align2::LEFT_CENTER,
+            "Total",
+            total_font.clone(),
+            visuals.strong_text_color(),
+        );
+        for (i, date) in dates.iter().enumerate() {
+            let slots = self.data.filled_slots(*date);
+            let cell = Rect::from_min_size(
+                Pos2::new(rect.left() + GUTTER_W + i as f32 * col_w, total_y),
+                Vec2::new(col_w, TOTAL_ROW_H),
+            );
+            let color = if slots > 0 {
+                let value = format!("{:.2}", slots_to_hours(slots));
+                let resp = ui
+                    .interact(cell, Id::new(("breakdown_total", i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!("Total: click to copy {value}"));
+                if resp.hovered() {
+                    painter.rect_filled(
+                        cell.shrink(1.0),
+                        3.0,
+                        visuals.widgets.hovered.weak_bg_fill,
+                    );
+                }
+                if resp.clicked() {
+                    ui.ctx().copy_text(value);
+                }
+                visuals.strong_text_color()
+            } else {
+                visuals.weak_text_color()
+            };
+            painter.text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                hours(slots),
+                total_font.clone(),
+                color,
+            );
+        }
+
         painter.hline(
             rect.x_range(),
             rect.top() + 0.5,
-            Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color),
+            Stroke::new(1.0, line_color),
         );
+        if !rows.is_empty() {
+            painter.hline(rect.x_range(), total_y + 0.5, Stroke::new(1.0, line_color));
+        }
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, col_w: f32) {
@@ -847,11 +906,12 @@ impl TimesheetApp {
             return;
         };
         let (col, row) = geom.cell_at(pos);
+        let mut changed = false;
         if self.stroke.is_none() && pos.x >= geom.left() {
             let current = self.data.slot(dates[col], row);
             self.stroke = self.start_stroke(current, secondary, (col, row));
             if let Some(stroke) = &self.stroke {
-                self.data.set_slot(dates[col], row, stroke.value);
+                changed |= self.data.set_slot(dates[col], row, stroke.value);
             }
         }
         if let Some(stroke) = &mut self.stroke {
@@ -862,9 +922,14 @@ impl TimesheetApp {
                 let t = s as f32 / steps as f32;
                 let c = (c0 + (col as f32 - c0) * t).round() as usize;
                 let r = (r0 + (row as f32 - r0) * t).round() as usize;
-                self.data.set_slot(dates[c], r, stroke.value);
+                changed |= self.data.set_slot(dates[c], r, stroke.value);
             }
             stroke.last = (col, row);
+        }
+        if changed {
+            // Side panel and breakdown are laid out before the grid so the Total row stays
+            // anchored; repaint right away so their counts and rows reflect this stroke.
+            ui.ctx().request_repaint();
         }
 
         // Auto-scroll while dragging past the visible edge.
@@ -1063,6 +1128,30 @@ impl TimesheetApp {
     }
 }
 
+fn breakdown_height(row_count: usize) -> f32 {
+    row_count as f32 * ROW_H + TOTAL_ROW_H
+}
+
+/// Minimum outer width for the right sidebar so its built-in text never wraps awkwardly or clips.
+fn side_panel_min_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let hint_w = SIDE_HINT_TEXT
+        .lines()
+        .map(|line| {
+            ui.painter()
+                .layout_no_wrap(line.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let margin = egui::Frame::side_top_panel(ui.style())
+        .total_margin()
+        .sum()
+        .x
+        + 4.0;
+    (hint_w + margin).ceil().max(260.0)
+}
+
 fn toggle(current: Option<Tool>, tool: Tool) -> Option<Tool> {
     if current == Some(tool) {
         None
@@ -1100,10 +1189,14 @@ impl eframe::App for TimesheetApp {
             }
         }
 
-        let side_w = (ui.available_width() * 0.2).max(240.0);
+        let avail = ui.available_width();
+        let min_side_w = side_panel_min_width(ui);
+        let max_side_w = (avail - 460.0).min(avail * 0.45).max(min_side_w);
+        let default_side_w = (avail * 0.22).clamp(min_side_w, 340.0);
         egui::Panel::right("projects_panel")
-            .resizable(false)
-            .exact_size(side_w)
+            .resizable(true)
+            .default_size(default_side_w)
+            .size_range(min_side_w..=max_side_w)
             .show(ui, |ui| self.side_panel(ui));
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1112,10 +1205,17 @@ impl eframe::App for TimesheetApp {
             let col_w = (ui.available_width() - GUTTER_W) / 7.0;
             self.day_headers(ui, col_w);
 
-            // The breakdown sits below the grid; the grid gives up height from its bottom
-            // edge as rows are added, so its scroll position doesn't move.
-            let breakdown_h = self.breakdown_rows().len() as f32 * ROW_H;
-            let grid_h = (ui.available_height() - breakdown_h).max(ROW_H * 4.0);
+            // Pin the breakdown to the bottom before laying out the grid so the grid gives up
+            // height from its bottom edge without its scroll position moving, and the Total row
+            // never jumps by a frame when a project row is added or removed while painting.
+            let breakdown_h = breakdown_height(self.breakdown_rows().len());
+            egui::Panel::bottom("day_breakdown")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .exact_size(breakdown_h)
+                .show(ui, |ui| self.day_breakdown(ui, col_w));
+
+            let grid_h = ui.available_height().max(ROW_H * 4.0);
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("grid")
                 .max_height(grid_h)
@@ -1133,7 +1233,6 @@ impl eframe::App for TimesheetApp {
                 area = area.vertical_scroll_offset(offset);
             }
             area.show(ui, |ui| self.grid(ui, col_w));
-            self.day_breakdown(ui, col_w);
         });
 
         self.settings_window(ui.ctx());
@@ -1170,7 +1269,12 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, hour_label};
+    use eframe::egui::{self, Pos2, Rect, Vec2};
+
+    use super::{
+        ROW_H, SIDE_HINT_TEXT, TOTAL_ROW_H, breakdown_height, clock, hour_label, hours,
+        side_panel_min_width,
+    };
 
     #[test]
     fn clock_formats() {
@@ -1189,5 +1293,153 @@ mod tests {
         assert_eq!(hour_label(0, false), "12 AM");
         assert_eq!(hour_label(12, false), "12 PM");
         assert_eq!(hour_label(23, false), "11 PM");
+    }
+
+    #[test]
+    fn breakdown_height_includes_total_row() {
+        assert_eq!(breakdown_height(0), TOTAL_ROW_H);
+        assert_eq!(breakdown_height(3), 3.0 * ROW_H + TOTAL_ROW_H);
+    }
+
+    #[test]
+    fn sidebar_fits_text_on_small_screen() {
+        let ctx = egui::Context::default();
+        let mut measured_min = 0.0;
+        let mut panel_rect = Rect::NOTHING;
+        let mut central_rect = Rect::NOTHING;
+        let mut button_rect = Rect::NOTHING;
+        let mut hint_width = 0.0;
+        let mut inner_width = 0.0;
+
+        // First render on a wide screen, then shrink to the minimum window size.
+        for size in [Vec2::new(1920.0, 1080.0), Vec2::new(800.0, 500.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let avail = ui.available_width();
+                measured_min = side_panel_min_width(ui);
+                let max_side_w = (avail - 460.0).min(avail * 0.45).max(measured_min);
+                let default_side_w = (avail * 0.22).clamp(measured_min, 340.0);
+                let resp = egui::Panel::right("projects_panel")
+                    .resizable(true)
+                    .default_size(default_side_w)
+                    .size_range(measured_min..=max_side_w)
+                    .show(ui, |ui| {
+                        inner_width = ui.available_width();
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        hint_width = SIDE_HINT_TEXT
+                            .lines()
+                            .map(|l| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        l.to_owned(),
+                                        font.clone(),
+                                        egui::Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0_f32, f32::max);
+                        let mut color = [0xa8, 0xc8, 0xec];
+                        let row = ui.horizontal(|ui| {
+                            ui.color_edit_button_srgb(&mut color);
+                            ui.add(
+                                egui::Button::selectable(
+                                    false,
+                                    "1  Very Long Project Name That Previously Overflowed",
+                                )
+                                .right_text(hours(40 * 4))
+                                .truncate()
+                                .min_size(Vec2::new(ui.available_width(), 0.0)),
+                            )
+                        });
+                        button_rect = row.inner.rect;
+                    });
+                panel_rect = resp.response.rect;
+                central_rect = egui::CentralPanel::default().show(ui, |_| {}).response.rect;
+            });
+            output.textures_delta.clear();
+        }
+
+        assert!(
+            panel_rect.width() >= measured_min,
+            "sidebar width {} < min {}",
+            panel_rect.width(),
+            measured_min
+        );
+        assert!(
+            inner_width >= hint_width,
+            "sidebar inner width {inner_width} < hint width {hint_width}"
+        );
+        assert!(
+            button_rect.right() <= panel_rect.right(),
+            "project row right {} overflows sidebar right {}",
+            button_rect.right(),
+            panel_rect.right()
+        );
+        assert!(
+            central_rect.width() >= 460.0,
+            "calendar width {} too small",
+            central_rect.width()
+        );
+    }
+
+    #[test]
+    fn total_row_stays_pinned_when_project_rows_change() {
+        let ctx = egui::Context::default();
+        let mut bottoms = Vec::new();
+        let mut row_counts = 0_usize;
+
+        // Frame 0: 0 project rows; Frame 1: grid adds a new project mid-frame;
+        // Frame 2: 1 project row; Frame 3: grid removes it mid-frame; Frame 4: 0 rows.
+        for frame in 0..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let breakdown_h = breakdown_height(row_counts);
+                    let resp = egui::Panel::bottom("day_breakdown")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .exact_size(breakdown_h)
+                        .show(ui, |ui| {
+                            ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), breakdown_h),
+                                egui::Sense::hover(),
+                            );
+                        });
+                    bottoms.push(resp.response.rect.bottom());
+
+                    let grid_h = ui.available_height().max(ROW_H * 4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("grid")
+                        .max_height(grid_h)
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 96.0 * ROW_H),
+                                egui::Sense::hover(),
+                            );
+                            if frame == 1 {
+                                row_counts = 1;
+                            } else if frame == 3 {
+                                row_counts = 0;
+                            }
+                        });
+                });
+            });
+            output.textures_delta.clear();
+        }
+
+        for bottom in &bottoms[1..] {
+            assert!(
+                (*bottom - bottoms[0]).abs() < 0.5,
+                "total row bottom shifted: {bottoms:?}"
+            );
+        }
     }
 }
